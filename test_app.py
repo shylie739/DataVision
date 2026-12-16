@@ -1,0 +1,124 @@
+"""Run with python -m unittest -v from the repository root."""
+
+import unittest
+from io import BytesIO
+from pathlib import Path
+
+import pandas as pd
+from streamlit.testing.v1 import AppTest
+
+import data as dt
+from charts import TYPES, plot
+
+
+class DataTests(unittest.TestCase):
+    def setUp(self):
+        self.df = dt.load(
+            (
+                "编号,日期,城市,金额,成本\n001,2026-01-01,上海,10,5\n002,2026-01-02,北京,20,7\n"
+                "003,2026-01-02,上海,15,9\n004,2026-01-03,上海,,10\n004,2026-01-03,上海,,10\n"
+            ).encode("gb18030"),
+            "a.csv",
+        )
+
+    def test_csv(self):
+        self.assertEqual(self.df.iloc[0, 0], "001")
+        self.assertEqual(self.df["金额"].sum(), 45)
+        self.assertEqual(self.df["日期"].iloc[0], pd.Timestamp(2026, 1, 1))
+        self.assertEqual(dt.load(b"x;y\n1;2\n", "x.csv").shape, (1, 2))
+        for raw in (b"", b"a,b\n", b"a,a\n1,2", b"a,b\n1,2,3"):
+            with self.assertRaises(ValueError):
+                dt.load(raw, "test.csv")
+
+    def test_sheet_choice(self):
+        stream = BytesIO()
+        with pd.ExcelWriter(stream, engine="openpyxl") as wb:
+            self.df[:1].to_excel(wb, sheet_name="A", index=False)
+            self.df.to_excel(wb, sheet_name="B", index=False)
+        self.assertEqual(dt.load(stream.getvalue(), "a.xlsx", "B").shape, (5, 5))
+
+    def test_cleaning(self):
+        x = dt.clean(self.df, "删除重复行")
+        self.assertEqual(len(x), 4)
+        self.assertEqual(len(dt.clean(x, "删除缺失行")), 3)
+        for method in ("均值填充", "中位数填充"):
+            self.assertEqual(dt.clean(x, method, "金额")["金额"].iloc[-1], 15)
+        self.assertEqual(dt.clean(x, "自定义填充", "金额", "17")["金额"].iloc[-1], 17)
+        self.assertIn("销售额", dt.clean(x, "重命名列", "金额", "销售额"))
+        self.assertNotIn("金额", dt.clean(x, "删除列", "金额"))
+        with self.assertRaises(ValueError):
+            dt.clean(x, "转换类型", "城市", "数值")
+        self.assertEqual(self.df["金额"].isna().sum(), 2)
+        self.assertEqual(
+            len(dt.clean(pd.DataFrame({"a": [1, 1, 1, 1, 100]}), "删除异常行", "a")), 4
+        )
+
+    def test_charts(self):
+        for kind in TYPES:
+            x = "成本" if kind in ("直方图", "散点图") else "城市"
+            fig = plot(self.df, kind, x, "金额", agg="求和")
+            self.assertTrue(fig.data, kind)
+            self.assertTrue(fig.to_json())
+
+    def test_downloads(self):
+        for form in ("CSV", "XLSX"):
+            self.assertEqual(
+                dt.load(dt.export(self.df, form), "a." + form.lower()).shape,
+                self.df.shape,
+            )
+        bad = pd.DataFrame({"<script>": ["=1+2", "@sample", "-text"], "a": [-3, 1, 2]})
+        self.assertNotIn(b"<script>", dt.export(bad, "HTML"))
+        self.assertIn(b"'=1+2", dt.export(bad, "CSV"))
+        self.assertIn(b"-3", dt.export(bad, "CSV"))
+        self.assertIn("相关性", dt.export(self.df, "HTML").decode())
+
+    def test_demo(self):
+        for source in dt.SOURCES:
+            df = dt.example(source)
+            self.assertTrue(dt.insights(df))
+            self.assertTrue(dt.summary(df).shape[0])
+        self.assertEqual(len(dt.example(dt.SOURCES[0])), 17948)
+
+    def test_workflow(self):
+        at = AppTest.from_file(
+            str(Path(__file__).with_name("app.py").resolve()), default_timeout=40
+        ).run()
+
+        def check():
+            self.assertFalse(at.exception, [e.message for e in at.exception])
+
+        def button(label):
+            next(b for b in at.button if b.label == label).click().run()
+            check()
+
+        check()
+        at.selectbox(key="period_widget").select("最近 7 天").run()
+        self.assertEqual(at.session_state["period"], 1)
+        for i in [2, 3, 4, 5, 6, 1]:
+            at.button(key=f"nav{i}").click().run()
+            check()
+        button("打开个人消费数据")
+        button("数据清洗")
+        button("应用清洗")
+        self.assertEqual(len(at.session_state["frame"]), 300)
+        button("撤销上一步")
+        self.assertEqual(len(at.session_state["frame"]), 304)
+        button("数据预览")
+        at.text_input[0].input("餐饮").run()
+        button("应用筛选")
+        self.assertEqual(
+            at.session_state["frame"]["消费类别"].unique().tolist(), ["餐饮"]
+        )
+        button("恢复原始数据")
+        self.assertEqual(len(at.session_state["frame"]), 304)
+        button("数据导入")
+        button("打开学生成绩数据")
+        button("可视化分析")
+        for k in TYPES:
+            at.selectbox[0].select(k).run()
+            check()
+            self.assertEqual(len(at.get("plotly_chart")), 1, k)
+
+
+if __name__ == "__main__":
+    unittest.main()
