@@ -1,10 +1,13 @@
 """Run with python -m unittest -v from the repository root."""
 
+import csv
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 import pandas as pd
+from openpyxl import load_workbook
 from streamlit.testing.v1 import AppTest
 
 import data as dt
@@ -78,6 +81,52 @@ class DataTests(unittest.TestCase):
             self.assertTrue(dt.insights(df))
             self.assertTrue(dt.summary(df).shape[0])
         self.assertEqual(len(dt.example(dt.SOURCES[0])), 17948)
+
+    def test_upload_guards(self):
+        self.assertTrue(dt.DEFUSEDXML)
+        for raw, file in [
+            (b"hello", "a.xlsx"),
+            (b"x\n1", "a.txt"),
+            (b"q" * 257 + b"\n1", "a.csv"),
+        ]:
+            with self.assertRaises(dt.InputError):
+                dt.load(raw, file)
+        with patch.object(dt, "MAX_TEXT", 4), self.assertRaises(dt.InputError):
+            dt.tabular([["col"], ["123"], ["456"]])
+        with patch.object(dt, "MAX_BYTES", 3), self.assertRaises(dt.InputError):
+            dt.workbook(b"test")
+        with patch.object(dt, "DEFUSEDXML", False), self.assertRaises(dt.InputError):
+            dt.workbook(b"test")
+
+    def test_export_boundaries(self):
+        labels = [
+            "＝test",
+            "\ufeff@sample",
+            " ＋abc",
+            "\u200b-test",
+            "one\rtwo",
+            'a,"quote"',
+        ]
+        source = pd.DataFrame({"=heading": labels, "number": [-7] * len(labels)})
+        out = dt.export(source, "CSV").decode("utf-8-sig")
+        parsed = list(csv.reader(StringIO(out, newline="")))
+        self.assertEqual(len(parsed), len(source) + 1)
+        self.assertEqual(parsed[0][0], "'=heading")
+        self.assertEqual([r[0] for r in parsed[1:5]], ["'" + x for x in labels[:4]])
+        self.assertEqual([r[0] for r in parsed[5:]], labels[4:])
+        wb = load_workbook(BytesIO(dt.export(source, "XLSX")))
+        self.assertTrue(all(cell.data_type == "s" for cell in wb.active["A"]))
+        self.assertEqual(wb.active["B2"].value, -7)
+        wb.close()
+        self.assertIn(b"Content-Security-Policy", dt.export(source, "HTML"))
+
+    def test_edit_limits(self):
+        with self.assertRaises(ValueError):
+            dt.clean(self.df, "自定义填充", "城市", "X" * 1025)
+        with self.assertRaises(ValueError):
+            dt.clean(self.df, "重命名列", "城市", "abc\x08")
+        with self.assertRaises(ValueError):
+            dt.clean(self.df, "自定义填充", "日期", "NaT")
 
     def test_workflow(self):
         at = AppTest.from_file(

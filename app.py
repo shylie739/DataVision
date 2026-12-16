@@ -3,6 +3,7 @@
 import csv
 import re
 from base64 import b64encode
+from contextlib import closing
 from html import escape
 from pathlib import Path
 
@@ -369,15 +370,26 @@ def importer(df):
             key=f"upload_{S.version}",
             max_upload_size=10,
         )
+        if not S.sample or S.log:
+            st.button(
+                "清空当前工作数据并返回示例",
+                on_click=install,
+                args=(demo(dt.SOURCES[0]), dt.SOURCES[0], True),
+                help="同时重置筛选和撤销历史，请先下载需要的结果。",
+            )
         if f:
             raw = f.getvalue()
             sheet = sep = None
             try:
                 if f.name.lower().endswith(".xlsx"):
-                    book = dt.workbook(raw)
-                    sheets = book.sheetnames
-                    book.close()
-                    sheet = st.selectbox("选择工作表", sheets)
+                    with closing(dt.workbook(raw)) as book:
+                        sheets = [ws.title for ws in book.worksheets]
+                        if not sheets:
+                            raise dt.InputError("工作簿没有数据工作表。")
+                        sheet = st.selectbox(
+                            "选择工作表", sheets, key=f"sheet_{f.file_id}"
+                        )
+                        new = dt.read_sheet(book, sheet)
                 else:
                     options = {
                         "自动识别": None,
@@ -387,11 +399,11 @@ def importer(df):
                         "竖线": "|",
                     }
                     sep = options[st.selectbox("分隔符", options.keys())]
-                new = dt.load(raw, f.name, sheet, sep)
+                    new = dt.load(raw, f.name, sheet, sep)
             except (UnicodeError, csv.Error):
                 st.warning("无法识别编码或分隔符，请使用 UTF-8 或 GB18030 编码的 CSV。")
-            except ValueError as e:
-                st.warning(str(e))
+            except dt.InputError as e:
+                note(str(e))
             except Exception:  # noqa: BLE001 - malformed workbooks raise parser-specific exceptions
                 st.warning("无法读取该文件，请检查格式、是否加密以及工作表是否有效。")
             else:
@@ -467,7 +479,7 @@ def preview(df):
                 if selected:
                     mask &= s.astype(str).isin(selected)
             else:
-                q = st.text_input("字段包含")
+                q = st.text_input("字段包含", key=f"contains_{S.version}_{field}")
                 if q:
                     mask &= s.astype("string").str.contains(
                         q, regex=False, case=False, na=False
@@ -545,7 +557,11 @@ def cleaning(df):
             if action == "转换类型":
                 arg = st.radio("目标类型", ["数值", "文本", "日期"], horizontal=True)
             if action in ("重命名列", "自定义填充"):
-                arg = st.text_input("新列名" if action == "重命名列" else "填充值")
+                arg = st.text_input(
+                    "新列名" if action == "重命名列" else "填充值",
+                    key=f"edit_{S.version}_{action}_{col}",
+                    max_chars=256 if action == "重命名列" else 1024,
+                )
             if action == "删除异常行":
                 flagged = df[dt.outliers(df[col])]
                 st.caption(

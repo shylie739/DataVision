@@ -6,15 +6,27 @@ import re
 from datetime import date, timedelta
 from html import escape
 from io import BytesIO, StringIO
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.xml import DEFUSEDXML
 
 SOURCES = ["电商销售数据", "学生成绩数据", "个人消费数据"]
 LIMIT = 50000
+MAX_BYTES = 10 * 1024**2
+MAX_TEXT = 12_000_000
+
+
+class InputError(ValueError):
+    """Only messages written by this application may be shown as file errors."""
+
+
+def validate_header(name):
+    if not name or len(name) > 256 or ILLEGAL_CHARACTERS_RE.search(name):
+        raise InputError("列名须为 1 至 256 个字符，且不能含非法控制字符。")
 
 
 def example(name):
@@ -121,33 +133,64 @@ def example(name):
 
 
 def workbook(raw):
-    with ZipFile(BytesIO(raw)) as archive:
-        if (
-            len(archive.infolist()) > 2000
-            or sum(f.file_size for f in archive.infolist()) > 40_000_000
-        ):
-            raise ValueError("工作簿解压后过大，请分表上传。")
+    if not DEFUSEDXML:
+        raise InputError("Excel 安全解析组件未启用，请联系管理员或改用 CSV。")
+    if len(raw) > MAX_BYTES:
+        raise InputError("文件超过 10 MB。")
+    try:
+        with ZipFile(BytesIO(raw)) as archive:
+            entries = archive.infolist()
+            if len(entries) > 2000 or sum(f.file_size for f in entries) > 40_000_000:
+                raise InputError("工作簿解压后过大，请分表上传。")
+            names = set(archive.namelist())
+            if (
+                len(names) != len(entries)
+                or "[Content_Types].xml" not in names
+                or any(f.flag_bits & 1 for f in entries)
+            ):
+                raise InputError("工作簿结构异常或已加密，请重新另存为 XLSX。")
+    except BadZipFile as exc:
+        raise InputError("无法读取工作簿，请确认是有效的 XLSX 文件。") from exc
     return load_workbook(BytesIO(raw), read_only=True, data_only=True, keep_links=False)
 
 
+def read_sheet(book, sheet):
+    if sheet not in [ws.title for ws in book.worksheets]:
+        raise InputError("请选择有效的数据工作表。")
+    ws = book[sheet]
+    if (ws.max_row or 0) > LIMIT + 1 or (ws.max_column or 0) > 100:
+        raise InputError("工作表范围过大，请移除多余空行或空列。")
+    # Bound iteration even when the workbook omits its dimensions.
+    return tabular(ws.iter_rows(values_only=True, max_row=ws.max_row or LIMIT + 2))
+
+
 def tabular(rows):
+    rows = iter(rows)
     headers = next(rows, ())
     names = [str(v).strip() if v is not None else "" for v in headers]
-    if not names or not all(names) or len(set(names)) != len(names):
-        raise ValueError("首行需要非空且互不重复的列名。")
     if len(names) > 100:
-        raise ValueError("最多支持 100 列。")
+        raise InputError("最多支持 100 列。")
+    if not names or not all(names) or len(set(names)) != len(names):
+        raise InputError("首行需要非空且互不重复的列名。")
+    for name in names:
+        validate_header(name)
     data = []
+    text_size = 0
     for i, row in enumerate(rows, 2):
+        if len(row) > 100:
+            raise InputError("最多支持 100 列。")
         if not row or all(v is None or not str(v).strip() for v in row):
             continue
         if len(row) != len(names):
-            raise ValueError(f"第 {i} 行的列数与表头不同，请检查分隔符。")
+            raise InputError(f"第 {i} 行的列数与表头不同，请检查分隔符。")
         if len(data) >= LIMIT or (len(data) + 1) * len(names) > 500000:
-            raise ValueError("最多 5 万行、50 万个单元格，请拆分后重试。")
+            raise InputError("最多 5 万行、50 万个单元格，请拆分后重试。")
+        text_size += sum(len(v) for v in row if isinstance(v, str))
+        if text_size > MAX_TEXT:
+            raise InputError("展开后的表格文本过大，请拆分工作表。")
         data.append(row)
     if not data:
-        raise ValueError("未找到数据行，请检查文件或工作表。")
+        raise InputError("未找到数据行，请检查文件或工作表。")
     df = pd.DataFrame(data, columns=names)
     for col in names:
         s = df[col]
@@ -182,23 +225,24 @@ def tabular(rows):
 
 
 def load(raw, filename, sheet=None, separator=None):
-    if len(raw) > 10 * 1024**2:
-        raise ValueError("文件超过 10 MB。")
+    if len(raw) > MAX_BYTES:
+        raise InputError("文件超过 10 MB。")
     if filename.lower().endswith(".xlsx"):
         book = workbook(raw)
         try:
-            ws = book[sheet] if sheet else book.active
-            if (ws.max_row or 0) > LIMIT + 1 or (ws.max_column or 0) > 100:
-                raise ValueError("工作表范围过大，请移除多余空行或空列。")
-            return tabular(ws.iter_rows(values_only=True))
+            return read_sheet(
+                book, sheet or (book.worksheets[0].title if book.worksheets else None)
+            )
         finally:
             book.close()
+    if not filename.lower().endswith(".csv"):
+        raise InputError("仅支持 CSV 和 XLSX 文件。")
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = raw.decode("gb18030")
     if "\x00" in text:
-        raise ValueError("请保存为 UTF-8 或 GB18030 编码的 CSV。")
+        raise InputError("请保存为 UTF-8 或 GB18030 编码的 CSV。")
     if not separator:
         try:
             separator = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|").delimiter
@@ -235,12 +279,17 @@ def clean(df, action, col=None, arg=""):
     elif action == "自定义填充":
         if not arg.strip():
             raise ValueError("请输入填充值。")
+        if len(arg) > 1024 or len(arg) * int(s.isna().sum()) > MAX_TEXT:
+            raise ValueError("填充值过长或填充后的文本过大，请缩短内容。")
         if col in numeric(df):
             if not np.isfinite(float(arg)):
                 raise ValueError("请输入有限数值。")
             result[col] = s.astype(float).fillna(float(arg))
         elif pd.api.types.is_datetime64_any_dtype(s):
-            result[col] = s.fillna(pd.Timestamp(arg))
+            value = pd.Timestamp(arg)
+            if pd.isna(value) or value.tzinfo != s.dt.tz:
+                raise ValueError("请输入与该列时区一致的有效日期。")
+            result[col] = s.fillna(value)
         else:
             result[col] = s.fillna(arg)
     elif action == "删除异常行":
@@ -248,6 +297,7 @@ def clean(df, action, col=None, arg=""):
     elif action == "删除列":
         result = df.drop(columns=[col])
     elif action == "重命名列":
+        validate_header(arg.strip())
         if not arg.strip() or arg.strip() in df:
             raise ValueError("请填写未被使用的新列名。")
         result = df.rename(columns={col: arg.strip()})
@@ -379,7 +429,9 @@ def insights(df):
 
 
 def safe_cell(v):
-    if isinstance(v, str) and re.match(r"^\s*[=+@\-]", v):
+    if isinstance(v, str) and re.match(
+        r"^[\s\ufeff\u200b-\u200f\u2060]*[=+@\-＝＋＠－]", v
+    ):
         return "'" + v
     return v
 
@@ -395,7 +447,7 @@ def export(df, kind):
                     index=False, escape=True, na_rep="—"
                 )
         return (
-            """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>DataVision 分析报告</title>
+            """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><title>DataVision 分析报告</title>
         <style>body{font:16px/1.8 system-ui;margin:5% auto;max-width:1000px;padding:16px;color:#222943}
         h2{font-size:19px;color:#5943e7}table{border-collapse:collapse;width:100%;font-size:14px}
         td,th{padding:8px;border:1px solid #ddd;text-align:left}th{background:#f3f2fe}</style>
@@ -403,8 +455,11 @@ def export(df, kind):
             + body
             + "</html>"
         ).encode()
+    if kind not in {"CSV", "XLSX"}:
+        raise ValueError("不支持该格式。")
     if kind == "XLSX":
         for col in df:
+            validate_header(col)
             if isinstance(df[col].dtype, pd.DatetimeTZDtype):
                 raise TypeError("Excel 无法保存时区，请先转为文本。")
             if col not in numeric(df):
@@ -421,7 +476,9 @@ def export(df, kind):
             safe[c] = df[c].map(safe_cell, na_action="ignore")
     safe.columns = [safe_cell(c) for c in safe.columns]
     if kind == "CSV":
-        return safe.to_csv(index=False).encode("utf-8-sig")
+        return safe.to_csv(
+            index=False, quoting=csv.QUOTE_ALL, lineterminator="\r\n"
+        ).encode("utf-8-sig")
     buf = BytesIO()
     safe.to_excel(
         buf, index=False, engine="openpyxl", sheet_name="数据", freeze_panes=(1, 0)
