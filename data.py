@@ -5,7 +5,7 @@ import random
 import re
 from datetime import date, timedelta
 from html import escape
-from io import BytesIO, StringIO
+from io import BytesIO, TextIOWrapper
 from zipfile import BadZipFile, ZipFile
 
 import numpy as np
@@ -16,7 +16,6 @@ from openpyxl.xml import DEFUSEDXML
 
 SOURCES = ["电商销售数据", "学生成绩数据", "个人消费数据"]
 LIMIT = 50000
-MAX_BYTES = 10 * 1024**2
 MAX_TEXT = 12_000_000
 
 
@@ -135,8 +134,6 @@ def example(name):
 def workbook(raw):
     if not DEFUSEDXML:
         raise InputError("Excel 安全解析组件未启用，请联系管理员或改用 CSV。")
-    if len(raw) > MAX_BYTES:
-        raise InputError("文件超过 10 MB。")
     try:
         with ZipFile(BytesIO(raw)) as archive:
             entries = archive.infolist()
@@ -164,7 +161,7 @@ def read_sheet(book, sheet):
     return tabular(ws.iter_rows(values_only=True, max_row=ws.max_row or LIMIT + 2))
 
 
-def tabular(rows):
+def tabular(rows, *, expanded=True):
     rows = iter(rows)
     headers = next(rows, ())
     names = [str(v).strip() if v is not None else "" for v in headers]
@@ -185,9 +182,10 @@ def tabular(rows):
             raise InputError(f"第 {i} 行的列数与表头不同，请检查分隔符。")
         if len(data) >= LIMIT or (len(data) + 1) * len(names) > 500000:
             raise InputError("最多 5 万行、50 万个单元格，请拆分后重试。")
-        text_size += sum(len(v) for v in row if isinstance(v, str))
-        if text_size > MAX_TEXT:
-            raise InputError("展开后的表格文本过大，请拆分工作表。")
+        if expanded:
+            text_size += sum(len(v) for v in row if isinstance(v, str))
+            if text_size > MAX_TEXT:
+                raise InputError("展开后的表格文本过大，请拆分工作表。")
         data.append(row)
     if not data:
         raise InputError("未找到数据行，请检查文件或工作表。")
@@ -225,8 +223,6 @@ def tabular(rows):
 
 
 def load(raw, filename, sheet=None, separator=None):
-    if len(raw) > MAX_BYTES:
-        raise InputError("文件超过 10 MB。")
     if filename.lower().endswith(".xlsx"):
         book = workbook(raw)
         try:
@@ -237,20 +233,29 @@ def load(raw, filename, sheet=None, separator=None):
             book.close()
     if not filename.lower().endswith(".csv"):
         raise InputError("仅支持 CSV 和 XLSX 文件。")
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = raw.decode("gb18030")
-    if "\x00" in text:
+    if b"\x00" in raw:
         raise InputError("请保存为 UTF-8 或 GB18030 编码的 CSV。")
-    if not separator:
-        try:
-            separator = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|").delimiter
-        except csv.Error:
-            separator = ","
-    return tabular(
-        csv.reader(StringIO(text, newline=""), delimiter=separator, strict=True)
-    )
+    try:
+        return read_csv(raw, separator, "utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    return read_csv(raw, separator, "gb18030")
+
+
+def read_csv(raw, separator, encoding):
+    # The uploader already holds the bytes. Avoid another full-size decoded copy.
+    with TextIOWrapper(BytesIO(raw), encoding=encoding, newline="") as stream:
+        if not separator:
+            try:
+                separator = (
+                    csv.Sniffer().sniff(stream.read(8192), delimiters=",;\t|").delimiter
+                )
+            except csv.Error:
+                separator = ","
+            stream.seek(0)
+        return tabular(
+            csv.reader(stream, delimiter=separator, strict=True), expanded=False
+        )
 
 
 def numeric(df):

@@ -93,10 +93,14 @@ class DataTests(unittest.TestCase):
                 dt.load(raw, file)
         with patch.object(dt, "MAX_TEXT", 4), self.assertRaises(dt.InputError):
             dt.tabular([["col"], ["123"], ["456"]])
-        with patch.object(dt, "MAX_BYTES", 3), self.assertRaises(dt.InputError):
-            dt.workbook(b"test")
         with patch.object(dt, "DEFUSEDXML", False), self.assertRaises(dt.InputError):
             dt.workbook(b"test")
+
+    def test_large_csv(self):
+        raw = b"category,amount\n" + (b"x" * 1000 + b",1\n") * 13000
+        frame = dt.load(raw, "large.csv")
+        self.assertEqual(frame.shape, (13000, 2))
+        self.assertEqual(frame["amount"].sum(), 13000)
 
     def test_export_boundaries(self):
         labels = [

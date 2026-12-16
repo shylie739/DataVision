@@ -362,13 +362,12 @@ def overview(df):
 def importer(df):
     with panel("import"):
         st.subheader("上传文件")
-        note("支持 CSV 和 Excel (.xlsx)，最大 10 MB。首行为字段名。请勿上传敏感信息。")
+        note("支持 CSV 和 Excel (.xlsx)。首行为字段名。请勿上传敏感信息。")
         f = st.file_uploader(
             "选择本地文件",
             type=["csv", "xlsx"],
             label_visibility="collapsed",
             key=f"upload_{S.version}",
-            max_upload_size=10,
         )
         if not S.sample or S.log:
             st.button(
