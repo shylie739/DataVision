@@ -1,4 +1,4 @@
-"""DataVision: session-independent operations. No uploads are written to disk."""
+"""DataVision: session-independent operations. Uploaded streams are session-local."""
 
 import csv
 import random
@@ -15,7 +15,8 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.xml import DEFUSEDXML
 
 SOURCES = ["电商销售数据", "学生成绩数据", "个人消费数据"]
-LIMIT = 50000
+from pathlib import Path
+
 MAX_TEXT = 12_000_000
 
 
@@ -131,14 +132,40 @@ def example(name):
     )
 
 
+def binary_stream(raw):
+    if isinstance(raw, bytes):
+        return BytesIO(raw)
+    raw.seek(0)
+    return raw
+
+
+def memory_check():
+    # Leave room for other sessions on memory-constrained container hosts.
+    try:
+        cg = Path("/sys/fs/cgroup")
+        limit = int((cg / "memory.max").read_text().strip())
+        used = int((cg / "memory.current").read_text().strip())
+        stats = dict(
+            line.split() for line in (cg / "memory.stat").read_text().splitlines()
+        )
+        if limit - used + int(stats.get("inactive_file", 0)) < min(
+            limit // 8, 96 * 1024**2
+        ):
+            raise InputError(
+                "文件已接收，当前可用内存不足以完成表格分析。请稍后重试或选择较小的工作表。"
+            )
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, InputError):
+            raise
+
+
 def workbook(raw):
     if not DEFUSEDXML:
         raise InputError("Excel 安全解析组件未启用，请联系管理员或改用 CSV。")
+    stream = binary_stream(raw)
     try:
-        with ZipFile(BytesIO(raw)) as archive:
+        with ZipFile(stream) as archive:
             entries = archive.infolist()
-            if len(entries) > 2000 or sum(f.file_size for f in entries) > 40_000_000:
-                raise InputError("工作簿解压后过大，请分表上传。")
             names = set(archive.namelist())
             if (
                 len(names) != len(entries)
@@ -146,58 +173,83 @@ def workbook(raw):
                 or any(f.flag_bits & 1 for f in entries)
             ):
                 raise InputError("工作簿结构异常或已加密，请重新另存为 XLSX。")
+            if any(f.file_size > 1000 * max(1, f.compress_size) for f in entries):
+                raise InputError("工作簿压缩比例异常，已停止解析。")
     except BadZipFile as exc:
         raise InputError("无法读取工作簿，请确认是有效的 XLSX 文件。") from exc
-    return load_workbook(BytesIO(raw), read_only=True, data_only=True, keep_links=False)
+    memory_check()
+    stream.seek(0)
+    return load_workbook(stream, read_only=True, data_only=True, keep_links=False)
 
 
 def read_sheet(book, sheet):
     if sheet not in [ws.title for ws in book.worksheets]:
         raise InputError("请选择有效的数据工作表。")
     ws = book[sheet]
-    if (ws.max_row or 0) > LIMIT + 1 or (ws.max_column or 0) > 100:
-        raise InputError("工作表范围过大，请移除多余空行或空列。")
-    # Bound iteration even when the workbook omits its dimensions.
-    return tabular(ws.iter_rows(values_only=True, max_row=ws.max_row or LIMIT + 2))
+    # Ignore inflated/stale dimensions left behind by formatting.
+    ws.reset_dimensions()
+    return tabular(ws.iter_rows(values_only=True), excel=True)
 
 
-def tabular(rows, *, expanded=True):
+def tabular(rows, *, excel=False):
     rows = iter(rows)
-    headers = next(rows, ())
+    headers = list(next(rows, ()))
+    if excel:
+        while headers and headers[-1] is None:
+            headers.pop()
     names = [str(v).strip() if v is not None else "" for v in headers]
-    if len(names) > 100:
-        raise InputError("最多支持 100 列。")
+    if excel:
+        used = set()
+        for i, name in enumerate(names):
+            base = name or f"未命名列{i + 1}"
+            label = base
+            j = 1
+            while label in used:
+                j += 1
+                label = f"{base}_{j}"
+            names[i] = label
+            used.add(label)
     if not names or not all(names) or len(set(names)) != len(names):
         raise InputError("首行需要非空且互不重复的列名。")
     for name in names:
         validate_header(name)
-    data = []
-    text_size = 0
+    # Compact batches into Arrow string buffers instead of retaining Python row objects.
+    batches = []
+    pending = []
+    width = len(names)
+    batch_size = max(1, min(8192, 100000 // width))
+
+    def flush():
+        memory_check()
+        batches.append(pd.DataFrame(pending, columns=names, dtype="string[pyarrow]"))
+        pending.clear()
+
     for i, row in enumerate(rows, 2):
-        if len(row) > 100:
-            raise InputError("最多支持 100 列。")
         if not row or all(v is None or not str(v).strip() for v in row):
             continue
-        if len(row) != len(names):
+        if excel and len(row) != width:
+            if len(row) > width and any(v is not None for v in row[width:]):
+                raise InputError(f"第 {i} 行存在没有对应表头的数据，请补齐表头。")
+            row = tuple(row[:width]) + (None,) * max(0, width - len(row))
+        if len(row) != width:
             raise InputError(f"第 {i} 行的列数与表头不同，请检查分隔符。")
-        if len(data) >= LIMIT or (len(data) + 1) * len(names) > 500000:
-            raise InputError("最多 5 万行、50 万个单元格，请拆分后重试。")
-        if expanded:
-            text_size += sum(len(v) for v in row if isinstance(v, str))
-            if text_size > MAX_TEXT:
-                raise InputError("展开后的表格文本过大，请拆分工作表。")
-        data.append(row)
-    if not data:
+        pending.append(row)
+        if len(pending) >= batch_size:
+            flush()
+    if pending:
+        flush()
+    if not batches:
         raise InputError("未找到数据行，请检查文件或工作表。")
-    df = pd.DataFrame(data, columns=names)
+    df = pd.concat(batches, ignore_index=True)
+    batches.clear()
     for col in names:
         s = df[col]
         if pd.api.types.is_datetime64_any_dtype(s):
             continue
-        s = s.astype("string").replace(r"^\s*$", pd.NA, regex=True)
+        s = s.mask(s.str.fullmatch(r"\s*", na=False))
         present = s.dropna()
         df[col] = s
-        if present.empty:
+        if present.empty or present.str.len().max() > 64:
             continue
         if present.str.fullmatch(
             r"\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d\d:\d\d(?::\d\d(?:\.\d+)?)?)?"
@@ -233,8 +285,6 @@ def load(raw, filename, sheet=None, separator=None):
             book.close()
     if not filename.lower().endswith(".csv"):
         raise InputError("仅支持 CSV 和 XLSX 文件。")
-    if b"\x00" in raw:
-        raise InputError("请保存为 UTF-8 或 GB18030 编码的 CSV。")
     try:
         return read_csv(raw, separator, "utf-8-sig")
     except UnicodeDecodeError:
@@ -244,7 +294,8 @@ def load(raw, filename, sheet=None, separator=None):
 
 def read_csv(raw, separator, encoding):
     # The uploader already holds the bytes. Avoid another full-size decoded copy.
-    with TextIOWrapper(BytesIO(raw), encoding=encoding, newline="") as stream:
+    stream = TextIOWrapper(binary_stream(raw), encoding=encoding, newline="")
+    try:
         if not separator:
             try:
                 separator = (
@@ -253,9 +304,16 @@ def read_csv(raw, separator, encoding):
             except csv.Error:
                 separator = ","
             stream.seek(0)
-        return tabular(
-            csv.reader(stream, delimiter=separator, strict=True), expanded=False
-        )
+
+        def checked_lines():
+            for line in stream:
+                if "\x00" in line:
+                    raise InputError("请保存为 UTF-8 或 GB18030 编码的 CSV。")
+                yield line
+
+        return tabular(csv.reader(checked_lines(), delimiter=separator, strict=True))
+    finally:
+        stream.detach()
 
 
 def numeric(df):

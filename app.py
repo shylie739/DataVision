@@ -4,6 +4,7 @@ import csv
 import re
 from base64 import b64encode
 from contextlib import closing
+from functools import partial
 from html import escape
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import streamlit as st
 
 import data as dt
 from charts import AGGS, COLORS, TYPES, finish, plot, ring, sales_trend
+from transfer import discard, uploader
 
 ROOT = Path(__file__).parent
 st.set_page_config(
@@ -46,14 +48,17 @@ def demo(name):
 
 
 def go(i):
+    if i != 1:
+        discard()
     S.page = i
 
 
 def install(df, name, sample=False):
+    discard()
     S.version = S.get("version", 0) + 1
     S.name, S.sample = name, sample
     S.original = df
-    S.frame = df.copy()
+    S.frame = df.copy(deep=False)
     S.period = 2 if sample and name == dt.SOURCES[0] else 0
     S.history, S.log = [], []
     S.page = 0
@@ -147,7 +152,7 @@ def table(df, height="auto"):
 @st.dialog("DataVision · 使用指南")
 def guide():
     st.markdown("""
-1. 在 **数据导入** 打开示例或上传 CSV、XLSX。工作区仅保存在本次会话中，刷新可能重置数据。
+1. 在 **数据导入** 打开示例或上传任意类型文件。CSV、XLSX 可继续做表格分析。工作区仅保存在本次会话中，刷新可能重置数据。
 2. 在 **数据预览** 搜索和筛选。点击「应用筛选」后，其余页面会使用筛选结果。
 3. 在 **数据清洗** 查看影响范围后应用操作。可撤销最近三次修改，也可恢复原始数据。
 4. 在 **可视化分析** 配置图表，悬停查看细节，用图表相机按钮下载 PNG。
@@ -362,13 +367,10 @@ def overview(df):
 def importer(df):
     with panel("import"):
         st.subheader("上传文件")
-        note("支持 CSV 和 Excel (.xlsx)。首行为字段名。请勿上传敏感信息。")
-        f = st.file_uploader(
-            "选择本地文件",
-            type=["csv", "xlsx"],
-            label_visibility="collapsed",
-            key=f"upload_{S.version}",
+        note(
+            "支持任意类型文件，按块上传。一次一份，替换、移除或离开本页会释放临时文件。请勿上传敏感资料。"
         )
+        f = uploader()
         if not S.sample or S.log:
             st.button(
                 "清空当前工作数据并返回示例",
@@ -376,8 +378,16 @@ def importer(df):
                 args=(demo(dt.SOURCES[0]), dt.SOURCES[0], True),
                 help="同时重置筛选和撤销历史，请先下载需要的结果。",
             )
-        if f:
-            raw = f.getvalue()
+        if f.done:
+            st.caption(f"已接收 {f.size:,} 字节 · SHA-256")
+            st.code(f.digest.hexdigest(), language=None)
+            if not f.name.lower().endswith((".xlsx", ".csv")):
+                st.success(
+                    "文件上传完成。此格式仅提供临时接收与校验，表格分析支持 CSV 和 XLSX。"
+                )
+        if f.done and f.name.lower().endswith((".xlsx", ".csv")):
+            raw = f.handle
+            raw.seek(0)
             sheet = sep = None
             try:
                 if f.name.lower().endswith(".xlsx"):
@@ -385,10 +395,9 @@ def importer(df):
                         sheets = [ws.title for ws in book.worksheets]
                         if not sheets:
                             raise dt.InputError("工作簿没有数据工作表。")
-                        sheet = st.selectbox(
-                            "选择工作表", sheets, key=f"sheet_{f.file_id}"
-                        )
-                        new = dt.read_sheet(book, sheet)
+                        sheet = st.selectbox("选择工作表", sheets, key=f"sheet_{f.uid}")
+                        with st.spinner("正在分批读取工作表，请稍候…"):
+                            new = dt.read_sheet(book, sheet)
                 else:
                     options = {
                         "自动识别": None,
@@ -398,13 +407,16 @@ def importer(df):
                         "竖线": "|",
                     }
                     sep = options[st.selectbox("分隔符", options.keys())]
-                    new = dt.load(raw, f.name, sheet, sep)
+                    with st.spinner("正在分批读取数据，请稍候…"):
+                        new = dt.load(raw, f.name, sheet, sep)
             except (UnicodeError, csv.Error):
                 st.warning("无法识别编码或分隔符，请使用 UTF-8 或 GB18030 编码的 CSV。")
             except dt.InputError as e:
                 note(str(e))
             except Exception:  # noqa: BLE001 - malformed workbooks raise parser-specific exceptions
-                st.warning("无法读取该文件，请检查格式、是否加密以及工作表是否有效。")
+                st.warning(
+                    "文件已接收，但无法识别表格，请确认格式正确、文件未加密且包含有效工作表。"
+                )
             else:
                 st.caption(
                     f"识别到 {len(new):,} 行 × {len(new.columns)} 列。确认导入会替换当前工作区。"
@@ -676,7 +688,10 @@ def downloads(df):
                     st.markdown(f"**{kind}**")
                     note(desc)
                 try:
-                    content = dt.export(df, kind)
+                    if df.size > 300000 or df.memory_usage(deep=True).sum() > 16000000:
+                        content = partial(dt.export, df, kind)
+                    else:
+                        content = dt.export(df, kind)
                 except (ValueError, TypeError, OverflowError, ImportError):
                     st.warning("该格式无法保存，请检查数据类型或改用其他格式。")
                 else:

@@ -1,7 +1,9 @@
 """Run with python -m unittest -v from the repository root."""
 
 import csv
+import hashlib
 import unittest
+from base64 import b64encode
 from io import BytesIO, StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +14,7 @@ from streamlit.testing.v1 import AppTest
 
 import data as dt
 from charts import TYPES, plot
+from transfer import Upload
 
 
 class DataTests(unittest.TestCase):
@@ -91,8 +94,6 @@ class DataTests(unittest.TestCase):
         ]:
             with self.assertRaises(dt.InputError):
                 dt.load(raw, file)
-        with patch.object(dt, "MAX_TEXT", 4), self.assertRaises(dt.InputError):
-            dt.tabular([["col"], ["123"], ["456"]])
         with patch.object(dt, "DEFUSEDXML", False), self.assertRaises(dt.InputError):
             dt.workbook(b"test")
 
@@ -101,6 +102,49 @@ class DataTests(unittest.TestCase):
         frame = dt.load(raw, "large.csv")
         self.assertEqual(frame.shape, (13000, 2))
         self.assertEqual(frame["amount"].sum(), 13000)
+
+    def test_stream_transfer(self):
+        with patch("transfer.CHUNK", 3):
+            item = Upload()
+            packet = {
+                "name": "sample.pptx",
+                "id": "a",
+                "size": 5,
+                "offset": 0,
+                "content": b64encode(b"abc").decode(),
+            }
+            item.accept(packet)
+            item.accept(packet)
+            self.assertFalse(item.done)
+            with self.assertRaises(ValueError):
+                item.accept({**packet, "offset": 4, "content": "YQ=="})
+            item.accept({**packet, "offset": 3, "content": b64encode(b"de").decode()})
+            self.assertTrue(item.done)
+            self.assertEqual(
+                item.digest.hexdigest(), hashlib.sha256(b"abcde").hexdigest()
+            )
+            handle = item.handle
+            self.assertEqual(handle.read(), b"abcde")
+            item.accept({"clear": True})
+            self.assertTrue(handle.closed)
+            self.assertFalse(item.done)
+
+    def test_large_sheet(self):
+        from openpyxl import Workbook
+
+        book = Workbook(write_only=True)
+        ws = book.create_sheet()
+        ws.append(["编号", "标题", "评论"])
+        for n in range(1000):
+            ws.append([n, "影片", "x" * 25000])
+        book.create_sheet().append(["y" * 20000] * 1000)
+        payload = BytesIO()
+        book.save(payload)
+        self.assertEqual(dt.load(payload, "movies.xlsx").shape, (1000, 3))
+        self.assertEqual(
+            dt.tabular([list(map(str, range(105))), [1] * 105], excel=True).shape,
+            (1, 105),
+        )
 
     def test_export_boundaries(self):
         labels = [
