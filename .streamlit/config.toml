@@ -7,9 +7,7 @@ textColor = "#202641"
 borderColor = "#e5e8f1"
 baseRadius = "0.65rem"
 
-[server]
-maxUploadSize = 10
-
 [client]
 toolbarMode = "minimal"
 showErrorDetails = "none"
+
