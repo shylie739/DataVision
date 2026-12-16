@@ -130,7 +130,36 @@ def ring(df, measure):
     return fig
 
 
-def plot(df, kind, x=None, y=None, group=None, agg="计数", title="", color=COLORS[0]):
+CATEGORY_TYPES = ("柱状图", "折线图", "面积图", "饼图")
+
+
+def rank_categories(df, x, y, group, agg):
+    """Rank complete categories before paging. Keep all subgroups together."""
+    if agg == "计数":
+        y = None
+    fields = list(dict.fromkeys(c for c in (x, y, group) if c is not None))
+    valid = df[fields].dropna()
+    if valid.empty:
+        raise ValueError("所选字段没有可绘制的完整记录。")
+    grouped = valid.groupby(x, observed=True, sort=True)
+    return grouped.size() if y is None else grouped[y].agg(AGGS[agg])
+
+
+def plot(
+    df,
+    kind,
+    x=None,
+    y=None,
+    group=None,
+    agg="计数",
+    title="",
+    color=COLORS[0],
+    *,
+    visible=None,
+):
+    height = 410
+    if kind in CATEGORY_TYPES and agg == "计数":
+        y = None
     palette = [color] + [c for c in COLORS if c != color]
     if kind == "相关性热力图":
         cols = numeric(df)
@@ -158,7 +187,7 @@ def plot(df, kind, x=None, y=None, group=None, agg="计数", title="", color=COL
             if frame[group].nunique() > 20:
                 raise ValueError("分组超过 20 类，请先筛选或更换字段。")
             frame[group] = frame[group].astype(str)
-        if kind in ("柱状图", "折线图", "面积图", "饼图"):
+        if kind in CATEGORY_TYPES:
             keys = [x] + ([group] if group else [])
             grouped = frame.groupby(keys, observed=True)
             vals = grouped.size() if agg == "计数" else grouped[y].agg(AGGS[agg])
@@ -166,11 +195,39 @@ def plot(df, kind, x=None, y=None, group=None, agg="计数", title="", color=COL
             while label in keys:
                 label += "（值）"
             chart = vals.rename(label).reset_index()
-            if len(chart) > (30 if kind == "饼图" else 3000):
-                raise ValueError("分类太多，请改选字段或在数据预览中缩小范围。")
+            if visible is None and chart[x].nunique() > (
+                30 if kind == "饼图" else 3000
+            ):
+                ranks = rank_categories(df, x, y, group, agg)
+                visible = (
+                    ranks.nlargest(20)
+                    if kind in ("柱状图", "饼图")
+                    else ranks.iloc[:200]
+                ).index
+            if visible is not None:
+                # Match the chosen order without dropping individual group members.
+                order = pd.Index(visible)
+                locations = order.get_indexer(chart[x])
+                chart = (
+                    chart.loc[locations >= 0]
+                    .iloc[locations[locations >= 0].argsort(kind="stable")]
+                    .copy()
+                )
+                if chart.empty:
+                    raise ValueError("没有匹配的分类。")
             if kind == "饼图":
                 if vals.min() < 0 or vals.sum() <= 0:
                     raise ValueError("饼图要求数值非负且总和大于零。")
+                if len(chart) < len(vals):
+                    rest = vals[~vals.index.isin(chart[x])].sum()
+                    name = f"其余分类（{len(vals) - len(chart):,} 项）"
+                    chart[x] = chart[x].astype(str)
+                    while name in chart[x].values:
+                        name += "*"
+                    chart = pd.concat(
+                        [chart, pd.DataFrame({x: [name], label: [rest]})],
+                        ignore_index=True,
+                    )
                 fig = px.pie(
                     chart,
                     names=x,
@@ -178,6 +235,38 @@ def plot(df, kind, x=None, y=None, group=None, agg="计数", title="", color=COL
                     hole=0.45,
                     color_discrete_sequence=palette,
                 )
+                fig.update_traces(sort=False)
+            elif kind == "柱状图" and visible is not None:
+                chart[x] = chart[x].astype(str)
+                names = chart[x].unique().tolist()
+                height = max(
+                    440,
+                    105
+                    + len(names)
+                    * max(28, 10 * (chart[group].nunique() if group else 1)),
+                )
+                fig = px.bar(
+                    chart,
+                    x=label,
+                    y=x,
+                    color=group,
+                    orientation="h",
+                    color_discrete_sequence=palette,
+                )
+                fig.update_layout(barmode="group")
+                fig.update_yaxes(
+                    type="category",
+                    categoryorder="array",
+                    categoryarray=names,
+                    autorange="reversed",
+                    title_text=None,
+                    showgrid=False,
+                    tickmode="array",
+                    tickvals=names,
+                    ticktext=[n if len(n) <= 20 else n[:19] + "…" for n in names],
+                )
+                if not group:
+                    fig.update_traces(texttemplate="%{x:,.4~f}", textposition="auto")
             else:
                 func = {"柱状图": px.bar, "折线图": px.line, "面积图": px.area}[kind]
                 fig = func(
@@ -202,4 +291,4 @@ def plot(df, kind, x=None, y=None, group=None, agg="计数", title="", color=COL
                 color_discrete_sequence=palette,
                 opacity=0.72,
             )
-    return finish(fig, title=title or None)
+    return finish(fig, height=height, title=title or None)

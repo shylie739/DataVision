@@ -13,7 +13,7 @@ from openpyxl import load_workbook
 from streamlit.testing.v1 import AppTest
 
 import data as dt
-from charts import TYPES, plot
+from charts import TYPES, plot, rank_categories
 from transfer import Upload
 
 
@@ -65,6 +65,56 @@ class DataTests(unittest.TestCase):
             fig = plot(self.df, kind, x, "金额", agg="求和")
             self.assertTrue(fig.data, kind)
             self.assertTrue(fig.to_json())
+
+    def test_many_movies(self):
+        df = pd.DataFrame(
+            {
+                "电影名称": [f"影片{i:05}" for i in range(62500)] + ["影片00001"],
+                "评分": [i % 10 for i in range(62500)] + [10],
+                "地区": ["甲"] * 62500 + ["乙"],
+            }
+        )
+        x, y = "电影名称", "评分"
+        ranks = rank_categories(df, x, y, None, "求和").sort_values(ascending=False)
+        self.assertEqual(ranks.iloc[0], 11)
+        fig = plot(df, "柱状图", x, y, agg="求和")
+        self.assertEqual(len(fig.data[0].y), 20)
+        self.assertEqual(fig.data[0].y[0], "影片00001")
+        self.assertEqual(fig.data[0].x[0], 11)
+        grouped = plot(df, "柱状图", x, y, "地区", agg="求和", visible=ranks.index[:1])
+        self.assertEqual(sum(sum(t.x) for t in grouped.data), 11)
+        for kind in ["折线图", "面积图", "柱状图", "饼图"]:
+            fig = plot(df, kind, x, y, agg="求和", visible=ranks.index[20:40])
+            self.assertTrue(fig.data)
+            if kind == "饼图":
+                self.assertEqual(sum(fig.data[0].values), df[y].sum())
+            elif kind == "柱状图":
+                self.assertEqual(list(fig.data[0].y), list(ranks.index[20:40]))
+
+    def test_chart_navigation(self):
+        at = AppTest.from_file(
+            str(Path(__file__).with_name("app.py").resolve()), default_timeout=35
+        ).run()
+        df = pd.DataFrame(
+            {
+                "电影名称": [f"影片{i}" for i in range(3501)],
+                "评分": [i % 10 for i in range(3501)],
+            }
+        )
+        at.session_state["frame"] = df
+        at.session_state["sample"] = False
+        at.session_state["period"] = 0
+        at.button(key="nav4").click().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(len(at.get("plotly_chart")), 1)
+        next(i for i in at.number_input if i.label == "页码").set_value(176).run()
+        self.assertTrue(any("3,501–3,501" in c.value for c in at.caption))
+        next(i for i in at.text_input if i.label == "搜索分类").input("影片3499").run()
+        self.assertEqual(len(at.get("plotly_chart")), 1)
+        self.assertTrue(any("匹配 1 个" in c.value for c in at.caption))
+        next(i for i in at.text_input if i.label == "搜索分类").input("查无此片").run()
+        self.assertTrue(at.info)
+        self.assertFalse(at.exception)
 
     def test_downloads(self):
         for form in ("CSV", "XLSX"):

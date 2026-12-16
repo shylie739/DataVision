@@ -12,7 +12,17 @@ import pandas as pd
 import streamlit as st
 
 import data as dt
-from charts import AGGS, COLORS, TYPES, finish, plot, ring, sales_trend
+from charts import (
+    AGGS,
+    CATEGORY_TYPES,
+    COLORS,
+    TYPES,
+    finish,
+    plot,
+    rank_categories,
+    ring,
+    sales_trend,
+)
 from transfer import discard, uploader
 
 ROOT = Path(__file__).parent
@@ -604,6 +614,58 @@ def cleaning(df):
             st.caption("操作记录　" + " → ".join(S.log[-6:]))
 
 
+def chart_window(df, kind, x, y, group, agg):
+    ranks = rank_categories(df, x, y, group, agg)
+    if len(ranks) <= 20:
+        return None
+    lines = kind in ("折线图", "面积图")
+    sizes = (
+        [50, 100, 200, 500]
+        if lines
+        else ([10, 15, 20] if kind == "饼图" else [10, 20, 30, 50])
+    )
+    a, b, c, d = st.columns([2, 1.4, 1, 1])
+    identity = f"{S.version}_{x}"
+    query = a.text_input(
+        "搜索分类",
+        placeholder="输入分类关键词",
+        key="cat_search_" + identity,
+        max_chars=100,
+    ).strip()
+    if not lines:
+        order = b.selectbox("排序方式", ["数值从高到低", "数值从低到高", "分类顺序"])
+        if order != "分类顺序":
+            ranks = ranks.sort_values(ascending=order == "数值从低到高", kind="stable")
+    else:
+        b.caption("按 X 轴顺序展示")
+    size = c.selectbox(
+        "每页分类数", sizes, index=2 if lines else (0 if kind == "饼图" else 1)
+    )
+    matches = ranks.index
+    if query:
+        matches = matches[
+            matches.astype(str).str.contains(query, case=False, regex=False, na=False)
+        ]
+    if not len(matches):
+        st.info("没有匹配的分类，请修改搜索词或清空搜索框。")
+        return matches
+    pages = (len(matches) + size - 1) // size
+    key = f"cat_page_{identity}_{kind}_{y}_{group}_{agg}_{size}_{query}_{pages}"
+    page = d.number_input("页码", 1, pages, 1, key=key)
+    start = (page - 1) * size
+    shown = matches[start : start + size]
+    details = f"共 {len(ranks):,} 个分类"
+    if query:
+        details += f" · 匹配 {len(matches):,} 个"
+    details += f" · 显示第 {start + 1:,}–{start + len(shown):,} 项 · 第 {page:,} / {pages:,} 页"
+    if kind == "饼图" and len(shown) < len(ranks):
+        details += " · 页外分类的聚合值合并为其余分类，占比按全部分类计算"
+    st.caption(details)
+    if agg == "求和" and y and "评分" in y:
+        st.caption("同名记录的评分会相加。如要比较平均评分，请将聚合方式改为“平均值”。")
+    return shown
+
+
 def visuals(df):
     with panel("plot"):
         kind = st.selectbox("图表类型", TYPES)
@@ -646,7 +708,14 @@ def visuals(df):
         title = t.text_input("图表标题", placeholder="自定义标题", max_chars=80)
         color = k.color_picker("主色", COLORS[0])
         try:
-            fig = plot(df, kind, x, y, group, agg, escape(title), color)
+            visible = None
+            if kind in CATEGORY_TYPES:
+                visible = chart_window(df, kind, x, y, group, agg)
+                if visible is not None and not len(visible):
+                    return
+            fig = plot(
+                df, kind, x, y, group, agg, escape(title), color, visible=visible
+            )
         except (ValueError, TypeError, KeyError, OverflowError) as e:
             note("无法绘图，请调整字段或筛选范围。" + str(e))
             return
