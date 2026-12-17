@@ -57,6 +57,31 @@ def demo(name):
     return dt.example(name)
 
 
+def open_example(name):
+    install(demo(name), name, True)
+
+
+def memo(slot, params, compute):
+    """One value per operation, scoped to this browser session and data revision."""
+    if S.get("cache_version") != S.version:
+        S.computed = {}
+        S.cache_version = S.version
+    store = S.computed
+    if slot not in store or store[slot][0] != params:
+        store[slot] = (params, compute())
+    return store[slot][1]
+
+
+def cardinality(df):
+    # For choosing chart dimensions only the thresholds up to 20 matter.
+    def count(series):
+        if len(series) > 256 and series.iloc[:256].nunique() > 20:
+            return 21
+        return min(21, series.nunique())
+
+    return memo("cardinality", None, lambda: {c: count(df[c]) for c in df})
+
+
 def go(i):
     if i != 1:
         discard()
@@ -65,6 +90,7 @@ def go(i):
 
 def install(df, name, sample=False):
     discard()
+    S.computed = {}
     S.version = S.get("version", 0) + 1
     S.name, S.sample = name, sample
     S.original = df
@@ -107,7 +133,13 @@ def selection():
     if not S.period:
         return S.frame
     dates = S.frame["订单日期"]
-    return S.frame[dates > dates.max() - pd.Timedelta(days=[0, 7, 30, 90][S.period])]
+    return memo(
+        "selection",
+        S.period,
+        lambda: S.frame[
+            dates > dates.max() - pd.Timedelta(days=[0, 7, 30, 90][S.period])
+        ],
+    )
 
 
 def jump(label, page, icon, primary=False):
@@ -263,9 +295,21 @@ def cards(df, previous=None):
         v = stats(df)
         vals = [f"¥{v[0]:,}", f"{v[1]:,}", f"¥{v[2]:,}", f"¥{v[3]:,.2f}"]
         before = stats(previous)
-        days = [stats(day) for _, day in df.groupby("订单日期")][-14:]
+        days = memo(
+            "daily",
+            S.period,
+            lambda: [stats(day) for _, day in df.groupby("订单日期")][-14:],
+        )
     else:
-        missing = int(df.isna().sum().sum())
+        missing, dup, affected = memo(
+            "quality",
+            None,
+            lambda: (
+                int(df.isna().sum().sum()),
+                int(df.duplicated().sum()),
+                int(df.isna().any().sum()),
+            ),
+        )
         labels = ["数据行数", "字段数量", "缺失值", "完整率"]
         vals = [
             f"{len(df):,}",
@@ -274,9 +318,9 @@ def cards(df, previous=None):
             f"{1 - missing / df.size:.2%}",
         ]
         hints = [
-            f"重复行 {df.duplicated().sum():,}",
+            f"重复行 {dup:,}",
             f"数值列 {len(dt.numeric(df))}",
-            f"涉及 {df.isna().any().sum()} 列",
+            f"涉及 {affected} 列",
             f"共 {df.size:,} 个单元格",
         ]
         shapes[:2] = [
@@ -326,7 +370,7 @@ def sales_dashboard(df):
                 label_visibility="collapsed",
                 width=110,
             )
-        chart(sales_trend(df, prior, m), "trend")
+        chart(memo("trend", m, lambda: sales_trend(df, prior, m)), "trend")
     with right, panel("share"):
         with st.container(horizontal=True, vertical_alignment="center"):
             st.subheader("商品类别占比", anchor=False)
@@ -336,7 +380,7 @@ def sales_dashboard(df):
                 label_visibility="collapsed",
                 width=110,
             )
-        chart(ring(df, m), "ring")
+        chart(memo("ring", m, lambda: ring(df, m)), "ring")
 
 
 def overview(df):
@@ -346,7 +390,8 @@ def overview(df):
     else:
         cards(df)
         cols = dt.numeric(df)
-        dims = [c for c in df if c not in cols and 1 < df[c].nunique() <= 18]
+        counts = cardinality(df)
+        dims = [c for c in df if c not in cols and 1 < counts[c] <= 18]
         left, right = st.columns([1.45, 1])
         with left, panel("auto"):
             st.subheader("数值分布" if cols else "各字段非空记录数")
@@ -374,7 +419,13 @@ def overview(df):
         table((df.iloc[::-1] if sales else df).head(8))
 
 
+@st.fragment
 def importer(df):
+    # Upload acknowledgements only rerender the import area. Navigation callbacks
+    # that replace the dataset must also refresh the outer page.
+    if S.page != 1:
+        st.rerun()
+
     with panel("import"):
         st.subheader("上传文件")
         note(
@@ -384,8 +435,8 @@ def importer(df):
         if not S.sample or S.log:
             st.button(
                 "清空当前工作数据并返回示例",
-                on_click=install,
-                args=(demo(dt.SOURCES[0]), dt.SOURCES[0], True),
+                on_click=open_example,
+                args=(dt.SOURCES[0],),
                 help="同时重置筛选和撤销历史，请先下载需要的结果。",
             )
         if f.done:
@@ -454,8 +505,8 @@ def importer(df):
                 note(desc)
                 st.button(
                     "打开" + name,
-                    on_click=install,
-                    args=(demo(name), name, True),
+                    on_click=open_example,
+                    args=(name,),
                     width="stretch",
                 )
         st.caption("打开示例将替换当前工作区，切换前请先导出需要保留的修改。")
@@ -510,7 +561,11 @@ def preview(df):
             df.columns.tolist(),
             key=f"keep{S.version}",
         )
-        subset = df.loc[mask.fillna(False), cols or list(df.columns)]
+        subset = (
+            df
+            if not cols and mask.fillna(False).all()
+            else df.loc[mask.fillna(False), cols or list(df.columns)]
+        )
         st.caption(
             f"匹配 {len(subset):,} 行 · {len(subset.columns)} 列。应用后其他页面也会使用这个范围。"
         )
@@ -518,7 +573,7 @@ def preview(df):
             "应用筛选",
             on_click=apply_change,
             args=(subset, "筛选数据"),
-            disabled=subset.empty or subset.equals(df),
+            disabled=subset.empty or subset is df or subset.equals(df),
             type="primary",
         )
     with panel("records"):
@@ -527,16 +582,22 @@ def preview(df):
         pages = max(1, (len(subset) + size - 1) // size)
         pos = st.number_input(f"页码 · 共 {pages} 页", 1, pages, 1)
         table(subset.iloc[(pos - 1) * size : pos * size], 416)
-    statistics(subset)
+    statistics(subset, reuse=subset is df)
 
 
-def statistics(df):
+def statistics(df, reuse=True):
     with panel("stats"):
         st.subheader("字段概况")
-        table(dt.profile(df))
+        table(
+            memo("profile", None, lambda: dt.profile(df)) if reuse else dt.profile(df)
+        )
         if dt.numeric(df) and not df.empty:
             st.subheader("描述统计")
-            table(dt.summary(df))
+            table(
+                memo("summary", None, lambda: dt.summary(df))
+                if reuse
+                else dt.summary(df)
+            )
             st.caption(
                 "标准差和方差采用样本口径。异常值按 1.5 倍四分位距计算，仅供核查。"
             )
@@ -615,7 +676,8 @@ def cleaning(df):
 
 
 def chart_window(df, kind, x, y, group, agg):
-    ranks = rank_categories(df, x, y, group, agg)
+    params = (x, y, group, agg)
+    ranks = memo("rank", params, lambda: rank_categories(df, x, y, group, agg))
     if len(ranks) <= 20:
         return None
     lines = kind in ("折线图", "面积图")
@@ -635,7 +697,13 @@ def chart_window(df, kind, x, y, group, agg):
     if not lines:
         order = b.selectbox("排序方式", ["数值从高到低", "数值从低到高", "分类顺序"])
         if order != "分类顺序":
-            ranks = ranks.sort_values(ascending=order == "数值从低到高", kind="stable")
+            ranks = memo(
+                "sorted",
+                (params, order),
+                lambda: ranks.sort_values(
+                    ascending=order == "数值从低到高", kind="stable"
+                ),
+            )
     else:
         b.caption("按 X 轴顺序展示")
     size = c.selectbox(
@@ -671,6 +739,7 @@ def visuals(df):
         kind = st.selectbox("图表类型", TYPES)
         nums = dt.numeric(df)
         cols = list(df.columns)
+        counts = cardinality(df)
         group = x = y = None
         agg = "计数"
         if kind in ["散点图", "箱线图", "直方图", "相关性热力图"] and not nums:
@@ -685,7 +754,7 @@ def visuals(df):
             if kind != "箱线图":
                 xs = nums if kind in ["直方图", "散点图"] else cols
                 first = next(
-                    (v for v in xs if 1 < df[v].nunique() <= 15 and v not in nums),
+                    (v for v in xs if 1 < counts[v] <= 15 and v not in nums),
                     xs[0],
                 )
                 if kind in ["折线图", "面积图"]:
@@ -699,7 +768,7 @@ def visuals(df):
                 if agg != "计数":
                     y = c.selectbox("数值字段", nums)
             if kind != "饼图":
-                groups = [v for v in cols if v not in (x, y) and df[v].nunique() <= 20]
+                groups = [v for v in cols if v not in (x, y) and counts[v] <= 20]
                 if groups:
                     group = st.selectbox(
                         "分组字段（可选）", groups, index=None, placeholder="不分组"
@@ -713,8 +782,35 @@ def visuals(df):
                 visible = chart_window(df, kind, x, y, group, agg)
                 if visible is not None and not len(visible):
                     return
+            source = df
+            if visible is not None and kind != "饼图":
+                # Slice the aggregation, not the original rows. No second full groupby.
+                if group is None:
+                    totals = memo(
+                        "rank",
+                        (x, y, group, agg),
+                        lambda: rank_categories(df, x, y, group, agg),
+                    )
+                    label = "记录数" if agg == "计数" else f"{y} · {agg}"
+                    while label == x:
+                        label += "（值）"
+                    source = totals.reindex(visible).rename(label).reset_index()
+                else:
+                    source = df.loc[
+                        df[x].isin(visible),
+                        list(dict.fromkeys(c for c in (x, y, group) if c is not None)),
+                    ]
             fig = plot(
-                df, kind, x, y, group, agg, escape(title), color, visible=visible
+                source,
+                kind,
+                x,
+                y,
+                group,
+                agg,
+                escape(title),
+                color,
+                visible=visible,
+                preaggregated=visible is not None and kind != "饼图" and group is None,
             )
         except (ValueError, TypeError, KeyError, OverflowError) as e:
             note("无法绘图，请调整字段或筛选范围。" + str(e))
@@ -729,7 +825,7 @@ def analysis(df):
     with panel("report"):
         st.subheader("统计发现")
         st.caption("以下结论通过当前范围内的统计量自动生成。")
-        for title, desc in dt.insights(df):
+        for title, desc in memo("insights", None, lambda: dt.insights(df)):
             st.markdown("**" + title + "**")
             note(desc)
     statistics(df)
@@ -740,7 +836,7 @@ def downloads(df):
         st.subheader("下载当前数据或分析报告")
         note(f"{S.name} · {len(df):,} 行 × {len(df.columns)} 列")
         note(
-            "导出范围以已应用的筛选和清洗为准。CSV 与 Excel 中可能触发公式的文本前会添加单引号。"
+            "点击下载时生成文件，导出范围以已应用的筛选和清洗为准。CSV 与 Excel 中可能触发公式的文本前会添加单引号。"
         )
         opts = [
             ("CSV", "UTF-8 编码，便于后续处理", "text/csv"),
@@ -756,30 +852,22 @@ def downloads(df):
                 with st.container(width="stretch"):
                     st.markdown(f"**{kind}**")
                     note(desc)
-                try:
-                    if df.size > 300000 or df.memory_usage(deep=True).sum() > 16000000:
-                        content = partial(dt.export, df, kind)
-                    else:
-                        content = dt.export(df, kind)
-                except (ValueError, TypeError, OverflowError, ImportError):
-                    st.warning("该格式无法保存，请检查数据类型或改用其他格式。")
-                else:
-                    st.download_button(
-                        "下载 " + kind,
-                        content,
-                        "DataVision." + kind.lower(),
-                        mime,
-                        icon=":material/download:",
-                        on_click="ignore",
-                        type="primary" if kind == "CSV" else "secondary",
-                    )
+                st.download_button(
+                    "下载 " + kind,
+                    partial(dt.export, df, kind),
+                    "DataVision." + kind.lower(),
+                    mime,
+                    icon=":material/download:",
+                    on_click="ignore",
+                    type="primary" if kind == "CSV" else "secondary",
+                )
     with panel("check"):
         st.subheader("导出预览")
         table(df.head(8))
 
 
 if "original" not in S:
-    install(demo(dt.SOURCES[0]), dt.SOURCES[0], True)
+    open_example(dt.SOURCES[0])
 sidebar()
 heading()
 [overview, importer, preview, cleaning, visuals, analysis, downloads][S.page](

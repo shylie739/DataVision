@@ -156,6 +156,7 @@ def plot(
     color=COLORS[0],
     *,
     visible=None,
+    preaggregated=False,
 ):
     height = 410
     if kind in CATEGORY_TYPES and agg == "计数":
@@ -180,7 +181,7 @@ def plot(
         )
     else:
         columns = list(dict.fromkeys(c for c in [x, y, group] if c is not None))
-        frame = df[columns].dropna().copy()
+        frame = df if preaggregated else df[columns].dropna().copy()
         if frame.empty:
             raise ValueError("所选字段没有可绘制的完整记录。")
         if group:
@@ -188,13 +189,17 @@ def plot(
                 raise ValueError("分组超过 20 类，请先筛选或更换字段。")
             frame[group] = frame[group].astype(str)
         if kind in CATEGORY_TYPES:
-            keys = [x] + ([group] if group else [])
-            grouped = frame.groupby(keys, observed=True)
-            vals = grouped.size() if agg == "计数" else grouped[y].agg(AGGS[agg])
-            label = "记录数" if agg == "计数" else f"{y} · {agg}"
-            while label in keys:
-                label += "（值）"
-            chart = vals.rename(label).reset_index()
+            if preaggregated:
+                chart = df
+                label = df.columns[1]
+            else:
+                keys = [x] + ([group] if group else [])
+                grouped = frame.groupby(keys, observed=True)
+                vals = grouped.size() if agg == "计数" else grouped[y].agg(AGGS[agg])
+                label = "记录数" if agg == "计数" else f"{y} · {agg}"
+                while label in keys:
+                    label += "（值）"
+                chart = vals.rename(label).reset_index()
             if visible is None and chart[x].nunique() > (
                 30 if kind == "饼图" else 3000
             ):
@@ -204,7 +209,7 @@ def plot(
                     if kind in ("柱状图", "饼图")
                     else ranks.iloc[:200]
                 ).index
-            if visible is not None:
+            if visible is not None and not preaggregated:
                 # Match the chosen order without dropping individual group members.
                 order = pd.Index(visible)
                 locations = order.get_indexer(chart[x])

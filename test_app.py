@@ -116,6 +116,22 @@ class DataTests(unittest.TestCase):
         self.assertTrue(at.info)
         self.assertFalse(at.exception)
 
+    def test_session_speedups(self):
+        at = AppTest.from_file(
+            str(Path(__file__).with_name("app.py").resolve()), default_timeout=40
+        ).run()
+        with patch.object(dt, "export", wraps=dt.export) as generate:
+            at.button(key="nav6").click().run()
+            self.assertFalse(at.exception)
+            generate.assert_not_called()
+        with patch.object(dt, "insights", wraps=dt.insights) as inspect_data:
+            at.button(key="nav5").click().run()
+            at.button(key="nav5").click().run()
+            self.assertEqual(inspect_data.call_count, 1)
+            at.selectbox(key="period_widget").select("最近 7 天").run()
+            self.assertEqual(inspect_data.call_count, 2)
+            self.assertFalse(at.exception)
+
     def test_downloads(self):
         for form in ("CSV", "XLSX"):
             self.assertEqual(
