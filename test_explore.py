@@ -79,6 +79,7 @@ class TestCenter(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertGreater(len(at.session_state["hub"]["hit"][0]), 0)
         at.segmented_control[0].set_value("问答助手").run()
+        at.radio[0].set_value("免费问答").run()
         at.chat_input[0].set_value("销售额最高的10条").run()
         self.assertFalse(at.exception)
         self.assertEqual(len(at.session_state["hub"]["context"]), 10)

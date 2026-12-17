@@ -196,6 +196,11 @@ def lookup(df, apply_change):
 
 def chat(df, apply_change):
     h = S.hub
+    if st.radio("问答模式", ["DeepSeek", "免费问答"], horizontal=True) == "DeepSeek":
+        import deep_chat
+
+        deep_chat.show(df)
+        return
     a, b = st.columns([3, 1])
     a.subheader("数据问答助手")
     if b.button("清空对话"):
