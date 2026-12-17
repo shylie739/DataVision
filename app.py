@@ -1,9 +1,7 @@
 """DataVision interactive Streamlit application."""
 
-import csv
 import re
 from base64 import b64encode
-from contextlib import closing
 from functools import partial
 from html import escape
 from pathlib import Path
@@ -13,7 +11,8 @@ import streamlit as st
 
 import center
 import data as dt
-import explore as ex
+import library as lib
+from batch_transfer import discard
 from charts import (
     AGGS,
     CATEGORY_TYPES,
@@ -25,7 +24,6 @@ from charts import (
     ring,
     sales_trend,
 )
-from transfer import discard, uploader
 
 ROOT = Path(__file__).parent
 st.set_page_config(
@@ -41,6 +39,7 @@ PAGES = [
     "可视化分析",
     "智能分析",
     "数据导出",
+    "文件管理",
 ]
 ICONS = [
     "grid_view",
@@ -50,6 +49,7 @@ ICONS = [
     "bar_chart",
     "auto_awesome",
     "download",
+    "folder_open",
 ]
 PERIODS = ["全部日期", "最近 7 天", "最近 30 天", "最近 90 天"]
 
@@ -202,7 +202,7 @@ def table(df, height="auto"):
 @st.dialog("DataVision · 使用指南")
 def guide():
     st.markdown("""
-1. 在 **数据导入** 打开示例或上传任意类型文件。CSV、XLSX 可继续做表格分析。工作区仅保存在本次会话中，刷新可能重置数据。
+1. 在 **数据导入** 打开示例或批量上传文件。在 **文件管理** 切换、联合检索、合并或对比。工作区仅保存在本次会话中，刷新可能重置数据。
 2. 在 **数据预览** 搜索和筛选。点击「应用筛选」后，其余页面会使用筛选结果。
 3. 在 **数据清洗** 查看影响范围后应用操作。可撤销最近三次修改，也可恢复原始数据。
 4. 在 **可视化分析** 配置图表，悬停查看细节，用图表相机按钮下载 PNG。
@@ -231,7 +231,8 @@ def sidebar():
         artwork(
             """<div class="brand"><svg viewBox="0 0 36 36"><defs><linearGradient id="logo" x2=".8" y2="1"><stop stop-color="#9885ff"/><stop offset="1" stop-color="#503bed"/></linearGradient></defs><path fill="url(#logo)" d="M2 4Q2 1 5 1H17a17 17 0 0 1 0 34H5q-3 0-3-3V18l7-5v15h7a10 10 0 0 0 0-20H9v1l-7 5Z"/><path fill="#7c67fc" d="M12 17l6-5v13h-6z"/></svg>DataVision</div>"""
         )
-        for i, name in enumerate(PAGES):
+        for i in (0, 1, 7, 2, 3, 4, 5, 6):
+            name = PAGES[i]
             if i in (0, 4):
                 st.html(
                     '<div class="group">'
@@ -438,80 +439,16 @@ def importer(df):
     with panel("import"):
         st.subheader("上传文件")
         note(
-            "支持 CSV、XLSX、DOCX、PPTX、PDF、TXT 和 JSON 分析。其他格式仅校验。一次一份，替换、移除或离开本页会释放临时文件。请勿上传敏感资料。"
+            "支持多选、拖放及追加。CSV、XLSX、DOCX、PPTX、PDF、TXT 和 JSON 可分析，其他格式仅校验。离开本页会释放未确认的文件。"
         )
-        f = uploader()
-        if not S.sample or S.log:
-            st.button(
-                "清空当前工作数据并返回示例",
-                on_click=open_example,
-                args=(dt.SOURCES[0],),
-                help="同时重置筛选和撤销历史，请先下载需要的结果。",
-            )
-        if f.done:
-            st.caption(f"已接收 {f.size:,} 字节 · SHA-256")
-            st.code(f.digest.hexdigest(), language=None)
-            if not f.name.lower().endswith((".xlsx", ".csv") + ex.DOCS):
-                st.success(
-                    "文件上传完成。此格式仅提供临时接收与校验，表格分析支持 CSV 和 XLSX。"
-                )
-        if f.done and f.name.lower().endswith((".xlsx", ".csv") + ex.DOCS):
-            raw = f.handle
-            raw.seek(0)
-            sheet = sep = None
-            try:
-                if f.name.lower().endswith(ex.DOCS):
-                    st.caption("提取可读取文字。图像、扫描件及嵌入对象不做识别。")
-                    new = ex.document(raw, Path(f.name).suffix.lower())
-                elif f.name.lower().endswith(".xlsx"):
-                    with closing(dt.workbook(raw)) as book:
-                        sheets = [ws.title for ws in book.worksheets]
-                        if not sheets:
-                            raise dt.InputError("工作簿没有数据工作表。")
-                        all_sheets = len(sheets) > 1 and st.checkbox(
-                            "合并所有工作表用于跨表检索", key=f"all_{f.uid}"
-                        )
-                        if not all_sheets:
-                            sheet = st.selectbox(
-                                "选择工作表", sheets, key=f"sheet_{f.uid}"
-                            )
-                        with st.spinner("正在分批读取工作表，请稍候…"):
-                            new = (
-                                ex.sheets(book)
-                                if all_sheets
-                                else dt.read_sheet(book, sheet)
-                            )
-                else:
-                    options = {
-                        "自动识别": None,
-                        "逗号": ",",
-                        "分号": ";",
-                        "制表符": "\t",
-                        "竖线": "|",
-                    }
-                    sep = options[st.selectbox("分隔符", options.keys())]
-                    with st.spinner("正在分批读取数据，请稍候…"):
-                        new = dt.load(raw, f.name, sheet, sep)
-            except (UnicodeError, csv.Error):
-                st.warning(
-                    "请检查文件内容、编码或分隔符，文本请使用 UTF-8 或 GB18030。"
-                )
-            except dt.InputError as e:
-                note(str(e))
-            except Exception:  # noqa: BLE001 - malformed workbooks raise parser-specific exceptions
-                st.warning(
-                    "文件已接收，但无法提取内容，请确认格式正确、文件未加密且有可读取的内容。"
-                )
-            else:
-                st.caption(
-                    f"识别到 {len(new):,} 行 × {len(new.columns)} 列。确认导入会替换当前工作区。"
-                )
-                table(new.head(6))
+        lib.batch(table)
+        if S.library:
+            st.button("查看已导入文件", on_click=go, args=(7,))
+            with st.expander("清空文件库"):
                 st.button(
-                    "确认导入",
-                    type="primary",
-                    on_click=install,
-                    args=(new, f.name, False),
+                    "清空当前工作数据并返回示例",
+                    on_click=lib.remove,
+                    args=(None, open_example),
                 )
     with panel("demos"):
         st.subheader("示例数据集")
@@ -533,7 +470,7 @@ def importer(df):
                     args=(name,),
                     width="stretch",
                 )
-        st.caption("打开示例将替换当前工作区，切换前请先导出需要保留的修改。")
+        st.caption("打开示例会切换当前视图，已导入文件可在文件管理中重新打开。")
 
 
 def preview(df):
@@ -894,8 +831,18 @@ def downloads(df):
 
 if "original" not in S:
     open_example(dt.SOURCES[0])
+lib.sync()
+if S.page != 7 or S.get("joint_signature", (None,))[0] != S.version:
+    S.pop("joint_output", None)
 sidebar()
 heading()
-[overview, importer, preview, cleaning, visuals, analysis, downloads][S.page](
-    selection()
-)
+[
+    overview,
+    importer,
+    preview,
+    cleaning,
+    visuals,
+    analysis,
+    downloads,
+    lambda _: lib.manager(open_example, go),
+][S.page](selection())

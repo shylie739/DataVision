@@ -16,6 +16,7 @@ export default function ({parentElement, data, setTriggerValue}) {
   };
   function cancel() {
     owner.currentUpload = null;
+    owner.queue = [];
     input.value = '';
     show('', '支持所有文件类型', false);
     setTriggerValue('packet', {clear:true});
@@ -24,42 +25,45 @@ export default function ({parentElement, data, setTriggerValue}) {
     if (offset === job.sent) return;
     job.sent = offset;
     const file = job.file;
-    show(file.name, '正在上传 '+bytes(offset)+' / '+bytes(file.size),true,offset/(file.size||1));
+    show(file.name, '剩余 '+owner.queue.length+' 份 · 正在上传 '+bytes(offset)+' / '+bytes(file.size),true,offset/(file.size||1));
     const reader = new FileReader();
     reader.onload = () => {
       if (owner.currentUpload !== job) return;
       setTriggerValue('packet',{id:job.id,name:file.name,size:file.size,offset,
-        content:reader.result.split(',')[1]});
+        more:owner.queue.length>0,content:reader.result.split(',')[1]});
     };
     reader.onerror = () => {cancel();status.textContent='无法读取文件，请重新选择。'};
     reader.readAsDataURL(file.slice(offset,offset+data.chunk));
   }
   function start(file) {
-    if (!file || pick.disabled) return;
+    if (!file) return;
     const job={file,id:crypto.randomUUID(),sent:-1};
     owner.currentUpload=job;
     send(job,0);
   }
+  function enqueue(files) {
+    if (pick.disabled || !files.length) return;
+    owner.queue=Array.from(files);
+    start(owner.queue.shift());
+  }
   pick.onclick=()=>input.click();
-  input.onchange=()=>{start(input.files[0]);input.value=''};
+  input.onchange=()=>{enqueue(input.files);input.value=''};
   clear.onclick=cancel;
   zone.ondragover=e=>{e.preventDefault();zone.classList.add('over')};
   zone.ondragleave=()=>zone.classList.remove('over');
   zone.ondrop=e=>{
     e.preventDefault();zone.classList.remove('over');
-    if(e.dataTransfer.files.length===1) start(e.dataTransfer.files[0]);
-    else if (!pick.disabled) status.textContent='请一次选择一个文件。';
+    enqueue(e.dataTransfer.files);
   };
   const job=owner.currentUpload;
-  if (data.done) {
+  if (data.done || data.error) {
+    if(job && data.uid && job.id!==data.uid) return;
     owner.currentUpload=null;
-    show(data.name,'已上传 · '+bytes(data.size),false);
-  } else if(data.error) {
-    owner.currentUpload=null;
-    show('',data.error,false);
+    if(owner.queue?.length) start(owner.queue.shift());
+    else show('',data.error || '已接收，可继续添加文件',false);
   } else if(job && data.uid===job.id) {
     send(job,data.offset);
   } else if(data.uid) {
-    show(data.name,'连接已中断，请移除并重新上传。',false);
-  } else if(!job) show('', '支持所有文件类型 · 分块传输',false);
+    show(data.name,'连接已中断，请取消并重新上传。',false);
+  } else if(!job) show('', '支持多选和拖放 · 分块传输',false);
 }

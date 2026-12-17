@@ -1,12 +1,9 @@
-"""One private, ephemeral upload per session, streamed over the component channel."""
+"""Queued ephemeral uploads, streamed over the component channel."""
 
 import base64
 import hashlib
 import shutil
 import tempfile
-from pathlib import Path
-
-import streamlit as st
 
 CHUNK = 3 * 1024**2
 RESERVE = 256 * 1024**2
@@ -89,44 +86,3 @@ class Upload:
             "error": self.error,
             "done": self.done,
         }
-
-
-def discard():
-    item = st.session_state.pop("transfer", None)
-    if item is not None:
-        item.reset()
-
-
-def receive():
-    item = st.session_state.transfer
-    try:
-        item.accept(st.session_state.dvfile.packet)
-    except OSError:
-        item.reset("临时存储空间不足或写入失败，上传已取消。")
-    except (ValueError, KeyError, TypeError):
-        item.reset("分块校验失败，请重新选择文件。")
-
-
-_uploader = st.components.v2.component(
-    "dv_transfer",
-    html="""<section><input type="file" hidden>
-    <button id="pick" type="button">选择文件</button>
-    <div class="detail"><b>或将文件拖到这里</b><div id="status" aria-live="polite"></div>
-    <progress hidden max="1"></progress></div>
-    <button id="clear" hidden type="button">移除</button></section>""",
-    css="""section{display:flex;align-items:center;flex-wrap:wrap;gap:14px;background:#f8f8ff;
-    border:1px dashed #b9b1fa;padding:24px 18px;border-radius:13px;color:#394260;font:14px/1.7 system-ui}
-    section.over{background:#eceaff}button{padding:10px 16px;border:0;border-radius:9px;background:#6551eb;color:white;
-    font:inherit;cursor:pointer}button:disabled{opacity:.6;cursor:wait}#clear{color:#5045ab;background:#ecebfe}
-    .detail{flex:1;min-width:150px;overflow-wrap:anywhere}#status{font-size:13px;color:#586485}
-    progress{accent-color:#6650ee;width:100%;height:8px}""",
-    js=Path(__file__).with_name("transfer.js").read_text(encoding="utf8"),
-)
-
-
-def uploader():
-    if "transfer" not in st.session_state:
-        st.session_state.transfer = Upload()
-    item = st.session_state.transfer
-    _uploader(key="dvfile", data=item.status(), on_packet_change=receive)
-    return item
