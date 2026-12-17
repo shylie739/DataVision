@@ -11,7 +11,9 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+import center
 import data as dt
+import explore as ex
 from charts import (
     AGGS,
     CATEGORY_TYPES,
@@ -93,6 +95,12 @@ def install(df, name, sample=False):
     S.computed = {}
     S.version = S.get("version", 0) + 1
     S.name, S.sample = name, sample
+    S.source_ids = (
+        df.attrs.pop("source_rows", None)
+        if df is not S.get("original")
+        else S.get("source_ids")
+    )
+    S.pop("hub", None)
     S.original = df
     S.frame = df.copy(deep=False)
     S.period = 2 if sample and name == dt.SOURCES[0] else 0
@@ -198,7 +206,8 @@ def guide():
 2. 在 **数据预览** 搜索和筛选。点击「应用筛选」后，其余页面会使用筛选结果。
 3. 在 **数据清洗** 查看影响范围后应用操作。可撤销最近三次修改，也可恢复原始数据。
 4. 在 **可视化分析** 配置图表，悬停查看细节，用图表相机按钮下载 PNG。
-5. 在 **数据导出** 下载当前范围的数据及可打印的 HTML 统计报告。
+5. 在 **智能分析** 检索关键词、查看建议，或在问答助手中输入「销售额最高的10条」。
+6. 在 **数据导出** 下载当前范围的数据及可打印的 HTML 统计报告。
 
 电商示例的时间范围以最后一笔订单为截止日，上期指之前等长的天数。首次清洗或筛选会将当前范围作为工作副本。
 """)
@@ -429,7 +438,7 @@ def importer(df):
     with panel("import"):
         st.subheader("上传文件")
         note(
-            "支持任意类型文件，按块上传。一次一份，替换、移除或离开本页会释放临时文件。请勿上传敏感资料。"
+            "支持 CSV、XLSX、DOCX、PPTX、PDF、TXT 和 JSON 分析。其他格式仅校验。一次一份，替换、移除或离开本页会释放临时文件。请勿上传敏感资料。"
         )
         f = uploader()
         if not S.sample or S.log:
@@ -442,23 +451,36 @@ def importer(df):
         if f.done:
             st.caption(f"已接收 {f.size:,} 字节 · SHA-256")
             st.code(f.digest.hexdigest(), language=None)
-            if not f.name.lower().endswith((".xlsx", ".csv")):
+            if not f.name.lower().endswith((".xlsx", ".csv") + ex.DOCS):
                 st.success(
                     "文件上传完成。此格式仅提供临时接收与校验，表格分析支持 CSV 和 XLSX。"
                 )
-        if f.done and f.name.lower().endswith((".xlsx", ".csv")):
+        if f.done and f.name.lower().endswith((".xlsx", ".csv") + ex.DOCS):
             raw = f.handle
             raw.seek(0)
             sheet = sep = None
             try:
-                if f.name.lower().endswith(".xlsx"):
+                if f.name.lower().endswith(ex.DOCS):
+                    st.caption("提取可读取文字。图像、扫描件及嵌入对象不做识别。")
+                    new = ex.document(raw, Path(f.name).suffix.lower())
+                elif f.name.lower().endswith(".xlsx"):
                     with closing(dt.workbook(raw)) as book:
                         sheets = [ws.title for ws in book.worksheets]
                         if not sheets:
                             raise dt.InputError("工作簿没有数据工作表。")
-                        sheet = st.selectbox("选择工作表", sheets, key=f"sheet_{f.uid}")
+                        all_sheets = len(sheets) > 1 and st.checkbox(
+                            "合并所有工作表用于跨表检索", key=f"all_{f.uid}"
+                        )
+                        if not all_sheets:
+                            sheet = st.selectbox(
+                                "选择工作表", sheets, key=f"sheet_{f.uid}"
+                            )
                         with st.spinner("正在分批读取工作表，请稍候…"):
-                            new = dt.read_sheet(book, sheet)
+                            new = (
+                                ex.sheets(book)
+                                if all_sheets
+                                else dt.read_sheet(book, sheet)
+                            )
                 else:
                     options = {
                         "自动识别": None,
@@ -471,12 +493,14 @@ def importer(df):
                     with st.spinner("正在分批读取数据，请稍候…"):
                         new = dt.load(raw, f.name, sheet, sep)
             except (UnicodeError, csv.Error):
-                st.warning("无法识别编码或分隔符，请使用 UTF-8 或 GB18030 编码的 CSV。")
+                st.warning(
+                    "请检查文件内容、编码或分隔符，文本请使用 UTF-8 或 GB18030。"
+                )
             except dt.InputError as e:
                 note(str(e))
             except Exception:  # noqa: BLE001 - malformed workbooks raise parser-specific exceptions
                 st.warning(
-                    "文件已接收，但无法识别表格，请确认格式正确、文件未加密且包含有效工作表。"
+                    "文件已接收，但无法提取内容，请确认格式正确、文件未加密且有可读取的内容。"
                 )
             else:
                 st.caption(
@@ -822,6 +846,8 @@ def visuals(df):
 
 
 def analysis(df):
+    if not center.show(df, apply_change, memo):
+        return
     with panel("report"):
         st.subheader("统计发现")
         st.caption("以下结论通过当前范围内的统计量自动生成。")

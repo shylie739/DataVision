@@ -216,6 +216,7 @@ def tabular(rows, *, excel=False):
     # Compact batches into Arrow string buffers instead of retaining Python row objects.
     batches = []
     pending = []
+    source_rows = []
     width = len(names)
     batch_size = max(1, min(8192, 100000 // width))
 
@@ -233,6 +234,7 @@ def tabular(rows, *, excel=False):
             row = tuple(row[:width]) + (None,) * max(0, width - len(row))
         if len(row) != width:
             raise InputError(f"第 {i} 行的列数与表头不同，请检查分隔符。")
+        source_rows.append(i)
         pending.append(row)
         if len(pending) >= batch_size:
             flush()
@@ -271,6 +273,7 @@ def tabular(rows, *, excel=False):
             and np.isfinite(numbers.dropna()).all()
         ):
             df[col] = numbers
+    df.attrs["source_rows"] = tuple(source_rows)
     return df
 
 
